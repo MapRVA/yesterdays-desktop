@@ -25,6 +25,15 @@ const SIDECAR_FIELDS: &[&str] = &[
     "subjects",
 ];
 
+/// File names that may appear in an import folder without being part of it.
+/// macOS Finder drops a `.DS_Store` into any folder it has displayed, so
+/// treating it as a stray file would make preflight fail for most Mac users.
+pub(crate) const IGNORED_FILE_NAMES: &[&str] = &[".DS_Store"];
+
+pub(crate) fn is_ignored_file_name(name: &str) -> bool {
+    IGNORED_FILE_NAMES.contains(&name)
+}
+
 // ---------------------------------------------------------------------------
 // Sidecar schema
 // ---------------------------------------------------------------------------
@@ -285,6 +294,9 @@ pub async fn preflight_folder(
             Some(n) => n.to_string(),
             None => continue,
         };
+        if is_ignored_file_name(&name) {
+            continue;
+        }
 
         // Sidecar: NNNNNN.json
         // Done sidecar: NNNNNN.json.done
@@ -1141,6 +1153,14 @@ mod tests {
         assert_eq!(item.image_id, Some(7));
         assert_eq!(item.pre_image_uuid, None);
         assert!(!item.uploaded);
+    }
+
+    #[test]
+    fn ds_store_is_ignored_but_other_dotfiles_are_not() {
+        assert!(is_ignored_file_name(".DS_Store"));
+        assert!(!is_ignored_file_name(".ds_store.jpg"));
+        assert!(!is_ignored_file_name("._000001.jpg"));
+        assert!(!is_ignored_file_name("000001.jpg"));
     }
 
     #[test]

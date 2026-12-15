@@ -326,8 +326,16 @@ pub async fn save_prepare_folder(
         if !dest_path.is_dir() {
             return Err("Destination exists but is not a folder.".into());
         }
+        // A `.DS_Store` doesn't count: Finder creates one as soon as the
+        // user opens the new folder, and preflight ignores it anyway.
         let mut rd = std::fs::read_dir(&dest_path)
-            .map_err(|e| format!("read destination: {}", e))?;
+            .map_err(|e| format!("read destination: {}", e))?
+            .filter(|entry| {
+                !matches!(entry, Ok(e) if e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::imports::is_ignored_file_name))
+            });
         if rd.next().is_some() {
             return Err("Destination folder is not empty. Choose an empty or new folder.".into());
         }
