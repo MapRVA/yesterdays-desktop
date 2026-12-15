@@ -16,6 +16,20 @@
         images_url: string;
     };
 
+    type PreCollection = {
+        id: number;
+        name: string;
+        description: string;
+        review_url: string;
+        counts: {
+            uploading: number;
+            awaiting_review: number;
+            reserved: number;
+            queued_for_import: number;
+            errors: number;
+        };
+    };
+
     type ImagesPage = {
         count: number;
         next: string | null;
@@ -30,6 +44,15 @@
     let loading = $state(true);
     let loadingMore = $state(false);
     let error = $state("");
+
+    // The collection's review queue: when it has one, new images are
+    // reviewed by staff before they're added.
+    let preCollection = $state<PreCollection | null>(null);
+    let showRequireReview = $state(false);
+    let reviewName = $state("");
+    let reviewDescription = $state("");
+    let creatingReview = $state(false);
+    let reviewError = $state("");
 
     let actionsOpen = $state(false);
     let actionsContainer: HTMLElement | undefined = $state();
@@ -88,10 +111,70 @@
             const imgData: ImagesPage = await imgResp.json();
             images = imgData.results;
             nextUrl = imgData.next;
+            if (auth.user?.can_import) await loadPreCollection(id);
         } catch (e) {
             error = String(e);
         } finally {
             loading = false;
+        }
+    }
+
+    async function loadPreCollection(id: string) {
+        preCollection = null;
+        try {
+            const resp = await fetch(
+                `${auth.instanceUrl}/api/v2/pre-collections/?target_collection=${id}`,
+                { headers: authHeaders() },
+            );
+            if (!resp.ok) return;
+            const data: { results: PreCollection[] } = await resp.json();
+            preCollection = data.results[0] ?? null;
+        } catch (e) {
+            console.error("review queue:", e);
+        }
+    }
+
+    function openRequireReview() {
+        actionsOpen = false;
+        reviewName = collection?.name ?? "";
+        reviewDescription = "";
+        reviewError = "";
+        showRequireReview = true;
+    }
+
+    async function requireReview() {
+        if (!collection) return;
+        creatingReview = true;
+        reviewError = "";
+        try {
+            const resp = await fetch(
+                `${auth.instanceUrl}/api/v2/pre-collections/`,
+                {
+                    method: "POST",
+                    headers: {
+                        ...authHeaders(),
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({
+                        name: reviewName.trim(),
+                        description: reviewDescription.trim(),
+                        target_collection: collection.id,
+                    }),
+                },
+            );
+            if (!resp.ok) {
+                const body = await resp.json().catch(() => null);
+                const detail = body
+                    ? Object.values(body).flat().join(" ")
+                    : `server returned ${resp.status}`;
+                throw new Error(detail);
+            }
+            preCollection = await resp.json();
+            showRequireReview = false;
+        } catch (e) {
+            reviewError = e instanceof Error ? e.message : String(e);
+        } finally {
+            creatingReview = false;
         }
     }
 
@@ -179,6 +262,17 @@
                             Upload higher-res replacements
                         </a>
                     </li>
+                    {#if auth.user?.can_import && !preCollection}
+                        <li>
+                            <button
+                                type="button"
+                                class="dropdown-item"
+                                onclick={openRequireReview}
+                            >
+                                Require review for new images…
+                            </button>
+                        </li>
+                    {/if}
                 </ul>
             </div>
         </div>
@@ -196,6 +290,116 @@
             </a>
         {/if}
     </div>
+
+    {#if showRequireReview}
+        <div class="card mb-4">
+            <div class="card-body">
+                <h2 class="h5 card-title">Require review for new images</h2>
+                <p class="small text-body-secondary">
+                    New images imported into this collection will wait in a
+                    review queue until staff keep or discard them on the
+                    website. Kept images are added in the order they were
+                    imported. To turn review off later, an admin deletes the
+                    empty queue.
+                </p>
+                <div class="mb-2">
+                    <label class="form-label small" for="review-name"
+                        >Queue name</label
+                    >
+                    <input
+                        id="review-name"
+                        class="form-control form-control-sm"
+                        maxlength="200"
+                        bind:value={reviewName}
+                    />
+                </div>
+                <div class="mb-3">
+                    <label class="form-label small" for="review-description"
+                        >Notes for reviewers (optional)</label
+                    >
+                    <textarea
+                        id="review-description"
+                        class="form-control form-control-sm"
+                        rows="2"
+                        bind:value={reviewDescription}
+                    ></textarea>
+                </div>
+                {#if reviewError}
+                    <div class="alert alert-danger small" role="alert">
+                        {reviewError}
+                    </div>
+                {/if}
+                <div class="d-flex gap-2">
+                    <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        disabled={creatingReview || !reviewName.trim()}
+                        onclick={requireReview}
+                    >
+                        {creatingReview ? "Creating…" : "Require review"}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-outline-secondary btn-sm"
+                        disabled={creatingReview}
+                        onclick={() => (showRequireReview = false)}
+                    >
+                        Cancel
+                    </button>
+                </div>
+            </div>
+        </div>
+    {/if}
+
+    {#if preCollection}
+        <div class="card mb-4">
+            <div class="card-body">
+                <div
+                    class="d-flex justify-content-between align-items-start gap-3"
+                >
+                    <div>
+                        <h2 class="h5 card-title mb-1">
+                            Review queue: {preCollection.name}
+                        </h2>
+                        <p class="small text-body-secondary mb-2">
+                            New images imported here wait for staff review
+                            before they're added.
+                        </p>
+                    </div>
+                    <a
+                        class="btn btn-outline-primary btn-sm text-nowrap"
+                        href={preCollection.review_url}
+                        target="_blank"
+                        rel="noopener noreferrer">Open review page</a
+                    >
+                </div>
+                <div class="small text-body-secondary">
+                    <strong>{preCollection.counts.awaiting_review.toLocaleString()}</strong>
+                    awaiting review ·
+                    <strong>{preCollection.counts.reserved.toLocaleString()}</strong>
+                    being reviewed ·
+                    <strong
+                        >{preCollection.counts.queued_for_import.toLocaleString()}</strong
+                    >
+                    kept, waiting to be added
+                    {#if preCollection.counts.uploading > 0}
+                        ·
+                        <strong
+                            >{preCollection.counts.uploading.toLocaleString()}</strong
+                        > still uploading
+                    {/if}
+                    {#if preCollection.counts.errors > 0}
+                        ·
+                        <span class="text-danger"
+                            ><strong
+                                >{preCollection.counts.errors.toLocaleString()}</strong
+                            > failed to import</span
+                        >
+                    {/if}
+                </div>
+            </div>
+        </div>
+    {/if}
 
     <div class="d-flex justify-content-between align-items-center mb-3">
         <h2 class="mb-0 h4">

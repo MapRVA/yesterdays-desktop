@@ -5,11 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
-use crate::{
-    collection_dir, content_type_for_file, send_with_refresh, TokenState, UploadUrlResponse,
-};
+use crate::{collection_dir, import_pipeline, TokenState};
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "tif", "tiff", "png", "webp"];
 const SIDECAR_FIELDS: &[&str] = &[
@@ -130,7 +128,7 @@ fn read_subjects(map: &serde_json::Map<String, Value>) -> Result<Vec<String>, St
 
 /// Parse a sidecar JSON blob into a [`Sidecar`], rejecting unknown keys,
 /// missing keys, and wrong-typed values. Returns the first error encountered.
-fn parse_sidecar(raw: &str) -> Result<Sidecar, String> {
+pub(crate) fn parse_sidecar(raw: &str) -> Result<Sidecar, String> {
     let value: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {}", e))?;
     let map = match value {
@@ -181,7 +179,12 @@ pub struct PreflightPair {
 pub struct CompletedPair {
     pub stem: String,
     pub done_path: String,
+    /// Set for a pair imported directly.
     pub image_id: Option<i64>,
+    /// Committed to a pre-collection for review.
+    pub staged: bool,
+    /// Not uploaded: a reviewer discarded this image before.
+    pub skipped: bool,
 }
 
 #[derive(Serialize)]
@@ -428,12 +431,13 @@ pub async fn preflight_folder(
                 });
                 continue;
             }
-            let image_id =
-                read_done_image_id(done_path).unwrap_or(None);
+            let info = read_done_info(done_path);
             completed.push(CompletedPair {
                 stem: stem.clone(),
                 done_path: done_path.display().to_string(),
-                image_id,
+                image_id: info.image_id,
+                staged: info.staged,
+                skipped: info.skipped,
             });
             continue;
         }
@@ -541,27 +545,48 @@ fn is_six_digits(s: &str) -> bool {
     s.len() == 6 && s.chars().all(|c| c.is_ascii_digit())
 }
 
+/// What a `.json.done` file says about how its pair was imported.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DoneInfo {
+    image_id: Option<i64>,
+    staged: bool,
+    skipped: bool,
+}
+
 /// A `.done` sidecar is the original sidecar with an extra `committed` block
-/// containing the assigned image_id. Read it back so the UI can show what was
-/// imported.
-fn read_done_image_id(path: &Path) -> Result<Option<i64>, ()> {
-    let raw = std::fs::read_to_string(path).map_err(|_| ())?;
-    let v: Value = serde_json::from_str(&raw).map_err(|_| ())?;
-    Ok(v.get("committed")
-        .and_then(|c| c.get("image_id"))
-        .and_then(|i| i.as_i64()))
+/// (see [`DoneMarker`]). Read it back so the UI can show what was imported.
+fn read_done_info(path: &Path) -> DoneInfo {
+    let committed = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("committed").cloned());
+    let Some(c) = committed else {
+        return DoneInfo::default();
+    };
+    DoneInfo {
+        image_id: c.get("image_id").and_then(Value::as_i64),
+        staged: c.get("staged").and_then(Value::as_bool).unwrap_or(false),
+        skipped: c.get("skipped").is_some(),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Import dispatcher
+// Batch state
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ImportStatus {
     Pending,
+    /// Direct: the image exists. Staged: it's waiting for review.
     Committed,
+    /// Staged: a reviewer discarded this image before, so it wasn't uploaded.
+    Skipped,
     Failed,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -574,12 +599,53 @@ pub struct ImportItem {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<i64>,
+    /// Staged: the upload slot that holds this image's place in the review
+    /// queue. Kept across pauses and failures so the place isn't lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_image_uuid: Option<String>,
+    /// Staged: the file is in its slot, but the metadata isn't committed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uploaded: bool,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+pub const DEFAULT_CONCURRENCY: u32 = 4;
+pub const MAX_CONCURRENCY: u32 = 8;
+
+fn default_concurrency() -> u32 {
+    DEFAULT_CONCURRENCY
+}
+
+fn clamp_concurrency(n: u32) -> u32 {
+    n.clamp(1, MAX_CONCURRENCY)
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct ImportsState {
+    /// Set when the batch stages images into this pre-collection for review.
+    /// Absent for direct imports, including every batch saved by older
+    /// versions of the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_collection_id: Option<u64>,
+    /// How many files upload at once.
+    #[serde(default = "default_concurrency")]
+    pub concurrency: u32,
     #[serde(default)]
     pub items: Vec<ImportItem>,
+    /// Things worth knowing that aren't failures, e.g. an image that lost
+    /// its place in the review queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl Default for ImportsState {
+    fn default() -> Self {
+        ImportsState {
+            pre_collection_id: None,
+            concurrency: DEFAULT_CONCURRENCY,
+            items: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -588,42 +654,15 @@ pub struct ImportsStateResponse {
     active: bool,
     paused: bool,
     folder: Option<String>,
-}
-
-#[derive(Serialize, Clone)]
-struct ImportProgress {
-    stem: String,
-    status: ImportStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image_id: Option<i64>,
-    done: u32,
-    total: u32,
-}
-
-#[derive(Serialize, Clone)]
-struct ImportActivity {
-    stem: String,
-    phase: &'static str,
-}
-
-#[derive(Serialize, Clone)]
-struct ImportComplete {
-    paused: bool,
-    /// Stopped on first failure (vs. paused by user vs. ran to completion).
-    stopped_on_error: bool,
-}
-
-#[derive(Serialize, Clone)]
-struct ImportError {
-    message: String,
+    pre_collection_id: Option<u64>,
+    concurrency: u32,
+    warnings: Vec<String>,
 }
 
 pub struct ActiveImports {
-    collection_id: u64,
-    folder: PathBuf,
-    paused: AtomicBool,
+    pub(crate) collection_id: u64,
+    pub(crate) folder: PathBuf,
+    pub(crate) paused: AtomicBool,
 }
 
 #[derive(Default)]
@@ -631,7 +670,7 @@ pub struct ImportsAppState {
     inner: Mutex<Option<Arc<ActiveImports>>>,
 }
 
-/// Resets `ImportsAppState.inner` to `None` whenever the dispatcher task
+/// Resets `ImportsAppState.inner` to `None` whenever the pipeline task
 /// returns — including on panic. Without it, a panic would leave the state
 /// marked active forever.
 struct ImportsDispatcherGuard {
@@ -654,14 +693,25 @@ fn imports_state_path(app: &tauri::AppHandle, collection_id: u64) -> Result<Path
     Ok(collection_dir(app, collection_id)?.join(IMPORTS_FILE))
 }
 
-fn load_imports_state(path: &Path) -> ImportsState {
+pub(crate) fn load_imports_state(path: &Path) -> ImportsState {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save_imports_state(path: &Path, state: &ImportsState) -> Result<(), String> {
+/// The folder a saved batch came from: every item's sidecar sits in it. The
+/// state file doesn't record the folder itself, so after an app restart this
+/// is the only place to find it.
+fn batch_folder(state: &ImportsState) -> Option<PathBuf> {
+    state
+        .items
+        .first()
+        .and_then(|i| Path::new(&i.sidecar_path).parent())
+        .map(Path::to_path_buf)
+}
+
+pub(crate) fn save_imports_state(path: &Path, state: &ImportsState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -672,153 +722,55 @@ fn save_imports_state(path: &Path, state: &ImportsState) -> Result<(), String> {
     Ok(())
 }
 
-fn update_import_status(
-    path: &Path,
-    file_lock: &Mutex<()>,
-    stem: &str,
-    status: ImportStatus,
-    error: Option<String>,
-    image_id: Option<i64>,
-) -> Result<(), String> {
-    let _guard = file_lock.lock().map_err(|e| e.to_string())?;
-    let mut state = load_imports_state(path);
-    for item in state.items.iter_mut() {
-        if item.stem == stem {
-            item.status = status.clone();
-            item.error = error.clone();
-            if let Some(id) = image_id {
-                item.image_id = Some(id);
+// ---------------------------------------------------------------------------
+// Done markers
+// ---------------------------------------------------------------------------
+
+/// How a pair left the folder's to-do list; recorded in its `.json.done`.
+pub(crate) enum DoneMarker {
+    /// Imported directly as this image.
+    Imported { image_id: i64 },
+    /// Committed to a pre-collection, where it waits for review.
+    Staged {
+        pre_collection_id: u64,
+        pre_image_uuid: String,
+    },
+    /// Not uploaded: a reviewer discarded this image before.
+    SkippedPreviouslyRejected,
+}
+
+impl DoneMarker {
+    fn committed_block(&self) -> Value {
+        let at = chrono_now_iso8601();
+        match self {
+            DoneMarker::Imported { image_id } => {
+                serde_json::json!({ "image_id": image_id, "at": at })
             }
-            break;
+            DoneMarker::Staged {
+                pre_collection_id,
+                pre_image_uuid,
+            } => serde_json::json!({
+                "staged": true,
+                "pre_collection_id": pre_collection_id,
+                "pre_image_uuid": pre_image_uuid,
+                "at": at,
+            }),
+            DoneMarker::SkippedPreviouslyRejected => {
+                serde_json::json!({ "skipped": "previously_rejected", "at": at })
+            }
         }
     }
-    save_imports_state(path, &state)
 }
 
-/// Build the JSON body for the `/api/v2/import/commit/` endpoint from a
-/// sidecar. Strings that the sidecar represents as `null` get serialized as
-/// empty strings — the server treats blank as "not provided" for these fields.
-fn commit_payload(slot_id: &str, sc: &Sidecar) -> serde_json::Value {
-    serde_json::json!({
-        "slot_id": slot_id,
-        "title": sc.title,
-        "original_date": sc.original_date,
-        "edtf_date": sc.edtf_date,
-        "source_url": sc.source_url.clone().unwrap_or_default(),
-        "description": sc.description.clone().unwrap_or_default(),
-        "creator": sc.creator.clone().unwrap_or_default(),
-        "reference_id": sc.reference_id.clone().unwrap_or_default(),
-        "license_name": sc.license_name.clone().unwrap_or_default(),
-        "rotation": sc.rotation,
-        "mirror": sc.mirror,
-        "subjects": sc.subjects,
-    })
-}
-
-#[derive(Deserialize)]
-struct CommitResponse {
-    image_id: i64,
-}
-
-/// Upload one sidecar+image pair and commit. Returns the new image_id on
-/// success.
-async fn upload_and_commit_pair(
-    client: &reqwest::Client,
-    app: &tauri::AppHandle,
-    instance_url: &str,
-    tokens: &Mutex<TokenState>,
-    collection_id: u64,
-    sidecar: &Sidecar,
-    image_path: &Path,
-) -> Result<i64, String> {
-    let mime = content_type_for_file(image_path);
-
-    let upload_url_endpoint = format!("{}/api/v2/import/upload-url/", instance_url);
-    let url_resp = send_with_refresh(app, instance_url, tokens, |token| {
-        client
-            .get(&upload_url_endpoint)
-            .query(&[
-                ("collection", collection_id.to_string()),
-                ("content_type", mime.to_string()),
-            ])
-            .bearer_auth(token)
-    })
-    .await
-    .map_err(|e| format!("upload-url request failed: {}", e))?;
-    if !url_resp.status().is_success() {
-        let status = url_resp.status();
-        let body = url_resp.text().await.unwrap_or_default();
-        return Err(format!("upload-url {}: {}", status, body.trim()));
-    }
-    let upload_info: UploadUrlResponse = url_resp
-        .json()
-        .await
-        .map_err(|e| format!("upload-url parse failed: {}", e))?;
-
-    let metadata = tokio::fs::metadata(image_path)
-        .await
-        .map_err(|e| format!("stat {}: {}", image_path.display(), e))?;
-    let content_length = metadata.len();
-    let file = tokio::fs::File::open(image_path)
-        .await
-        .map_err(|e| format!("open {}: {}", image_path.display(), e))?;
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = reqwest::Body::wrap_stream(stream);
-
-    let mut put_req = client
-        .put(&upload_info.upload_url)
-        .header("Content-Length", content_length)
-        .body(body);
-    for (k, v) in upload_info.upload_headers.iter() {
-        put_req = put_req.header(k.as_str(), v.as_str());
-    }
-    let put_resp = put_req
-        .send()
-        .await
-        .map_err(|e| format!("upload PUT failed: {}", e))?;
-    if !put_resp.status().is_success() {
-        let status = put_resp.status();
-        let body = put_resp.text().await.unwrap_or_default();
-        return Err(format!("R2 PUT {}: {}", status, body.trim()));
-    }
-
-    let commit_endpoint = format!("{}/api/v2/import/commit/", instance_url);
-    let payload = commit_payload(&upload_info.slot_id, sidecar);
-    let commit_resp = send_with_refresh(app, instance_url, tokens, |token| {
-        client
-            .post(&commit_endpoint)
-            .bearer_auth(token)
-            .json(&payload)
-    })
-    .await
-    .map_err(|e| format!("commit request failed: {}", e))?;
-    if !commit_resp.status().is_success() {
-        let status = commit_resp.status();
-        let body = commit_resp.text().await.unwrap_or_default();
-        return Err(format!("commit {}: {}", status, body.trim()));
-    }
-    let parsed: CommitResponse = commit_resp
-        .json()
-        .await
-        .map_err(|e| format!("commit parse failed: {}", e))?;
-    Ok(parsed.image_id)
-}
-
-/// Rename `NNNNNN.json` → `NNNNNN.json.done`, embedding the new image_id in
-/// the renamed file's `committed` block. Returns the path of the renamed file.
-fn mark_sidecar_done(sidecar_path: &Path, image_id: i64) -> Result<PathBuf, String> {
+/// Rename `NNNNNN.json` → `NNNNNN.json.done`, adding a `committed` block that
+/// records what happened. Returns the path of the renamed file.
+pub(crate) fn mark_sidecar_done(sidecar_path: &Path, marker: &DoneMarker) -> Result<PathBuf, String> {
     let raw = std::fs::read_to_string(sidecar_path)
         .map_err(|e| format!("read sidecar: {}", e))?;
     let mut v: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("parse sidecar for done-marking: {}", e))?;
     if let Some(map) = v.as_object_mut() {
-        map.insert(
-            "committed".into(),
-            serde_json::json!({
-                "image_id": image_id,
-                "at": chrono_now_iso8601(),
-            }),
-        );
+        map.insert("committed".into(), marker.committed_block());
     } else {
         return Err("sidecar root must be an object".into());
     }
@@ -893,246 +845,6 @@ fn is_leap_year(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-async fn run_imports_dispatcher(
-    app: tauri::AppHandle,
-    state_path: PathBuf,
-    folder: PathBuf,
-    active: Arc<ActiveImports>,
-    instance_url: String,
-    tokens: Arc<Mutex<TokenState>>,
-    collection_id: u64,
-) {
-    let client = reqwest::Client::builder()
-        .build()
-        .expect("failed to build reqwest client");
-
-    let pending: Vec<ImportItem> = {
-        let state = load_imports_state(&state_path);
-        state
-            .items
-            .into_iter()
-            .filter(|i| i.status == ImportStatus::Pending)
-            .collect()
-    };
-    let total = pending.len() as u32;
-    let mut done: u32 = 0;
-    let file_lock = Mutex::new(());
-    let mut stopped_on_error = false;
-
-    for item in pending {
-        if active.paused.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let _ = app.emit(
-            "import-activity",
-            ImportActivity {
-                stem: item.stem.clone(),
-                phase: "uploading",
-            },
-        );
-
-        // Re-parse the sidecar fresh from disk: rigorously checked by
-        // pre-flight but the operator may have edited a file between
-        // pre-flight and start; trust the parser as truth.
-        let sidecar_path = PathBuf::from(&item.sidecar_path);
-        let raw = match std::fs::read_to_string(&sidecar_path) {
-            Ok(s) => s,
-            Err(e) => {
-                let msg = format!("read sidecar: {}", e);
-                let _ = update_import_status(
-                    &state_path,
-                    &file_lock,
-                    &item.stem,
-                    ImportStatus::Failed,
-                    Some(msg.clone()),
-                    None,
-                );
-                done += 1;
-                let _ = app.emit(
-                    "import-progress",
-                    ImportProgress {
-                        stem: item.stem.clone(),
-                        status: ImportStatus::Failed,
-                        error: Some(msg),
-                        image_id: None,
-                        done,
-                        total,
-                    },
-                );
-                stopped_on_error = true;
-                break;
-            }
-        };
-        let sidecar = match parse_sidecar(&raw) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = update_import_status(
-                    &state_path,
-                    &file_lock,
-                    &item.stem,
-                    ImportStatus::Failed,
-                    Some(e.clone()),
-                    None,
-                );
-                done += 1;
-                let _ = app.emit(
-                    "import-progress",
-                    ImportProgress {
-                        stem: item.stem.clone(),
-                        status: ImportStatus::Failed,
-                        error: Some(e),
-                        image_id: None,
-                        done,
-                        total,
-                    },
-                );
-                stopped_on_error = true;
-                break;
-            }
-        };
-
-        let image_path = PathBuf::from(&item.image_path);
-        let result = upload_and_commit_pair(
-            &client,
-            &app,
-            &instance_url,
-            &tokens,
-            collection_id,
-            &sidecar,
-            &image_path,
-        )
-        .await;
-
-        match result {
-            Ok(image_id) => {
-                let rename_result = mark_sidecar_done(&sidecar_path, image_id);
-                if let Err(e) = rename_result {
-                    // The image is uploaded and the DB row exists on the
-                    // server, but we couldn't mark the local sidecar as done.
-                    // Persist the success state-side so a resume doesn't
-                    // re-upload, then stop and surface the issue.
-                    let persist = update_import_status(
-                        &state_path,
-                        &file_lock,
-                        &item.stem,
-                        ImportStatus::Committed,
-                        Some(format!("imported as #{} but failed to rename sidecar: {}", image_id, e)),
-                        Some(image_id),
-                    );
-                    if let Err(pe) = persist {
-                        let _ = app.emit(
-                            "import-error",
-                            ImportError {
-                                message: format!(
-                                    "Imported #{} but failed to persist state: {}. Resume may re-upload — investigate before continuing.",
-                                    image_id, pe
-                                ),
-                            },
-                        );
-                    }
-                    done += 1;
-                    let _ = app.emit(
-                        "import-progress",
-                        ImportProgress {
-                            stem: item.stem.clone(),
-                            status: ImportStatus::Committed,
-                            error: Some(format!(
-                                "imported as #{} but local sidecar rename failed: {}",
-                                image_id, e
-                            )),
-                            image_id: Some(image_id),
-                            done,
-                            total,
-                        },
-                    );
-                    stopped_on_error = true;
-                    break;
-                }
-
-                if let Err(pe) = update_import_status(
-                    &state_path,
-                    &file_lock,
-                    &item.stem,
-                    ImportStatus::Committed,
-                    None,
-                    Some(image_id),
-                ) {
-                    let _ = app.emit(
-                        "import-error",
-                        ImportError {
-                            message: format!(
-                                "Imported #{} but failed to persist state: {}. Investigate before resuming.",
-                                image_id, pe
-                            ),
-                        },
-                    );
-                    stopped_on_error = true;
-                    done += 1;
-                    let _ = app.emit(
-                        "import-progress",
-                        ImportProgress {
-                            stem: item.stem.clone(),
-                            status: ImportStatus::Committed,
-                            error: None,
-                            image_id: Some(image_id),
-                            done,
-                            total,
-                        },
-                    );
-                    break;
-                }
-                done += 1;
-                let _ = app.emit(
-                    "import-progress",
-                    ImportProgress {
-                        stem: item.stem.clone(),
-                        status: ImportStatus::Committed,
-                        error: None,
-                        image_id: Some(image_id),
-                        done,
-                        total,
-                    },
-                );
-            }
-            Err(e) => {
-                let _ = update_import_status(
-                    &state_path,
-                    &file_lock,
-                    &item.stem,
-                    ImportStatus::Failed,
-                    Some(e.clone()),
-                    None,
-                );
-                done += 1;
-                let _ = app.emit(
-                    "import-progress",
-                    ImportProgress {
-                        stem: item.stem.clone(),
-                        status: ImportStatus::Failed,
-                        error: Some(e),
-                        image_id: None,
-                        done,
-                        total,
-                    },
-                );
-                stopped_on_error = true;
-                break;
-            }
-        }
-    }
-
-    let paused_final = active.paused.load(Ordering::Relaxed);
-    let _ = folder; // currently unused inside the loop, but retained for future events
-    let _ = app.emit(
-        "import-complete",
-        ImportComplete {
-            paused: paused_final,
-            stopped_on_error,
-        },
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
@@ -1155,47 +867,32 @@ pub struct ImportInput {
     image_path: String,
 }
 
-#[tauri::command]
-pub async fn start_imports(
+fn ensure_idle(app_state: &ImportsAppState) -> Result<(), String> {
+    let guard = app_state
+        .inner
+        .lock()
+        .map_err(|e| format!("app state lock: {}", e))?;
+    if guard.is_some() {
+        return Err("An import batch is already in progress.".into());
+    }
+    Ok(())
+}
+
+/// Mark the batch active and run the pipeline in the background.
+#[allow(clippy::too_many_arguments)]
+fn spawn_pipeline(
     app: tauri::AppHandle,
-    app_state: tauri::State<'_, ImportsAppState>,
+    app_state: &ImportsAppState,
     collection_id: u64,
-    folder: String,
+    folder: PathBuf,
+    state_path: PathBuf,
     instance_url: String,
     access_token: String,
     refresh_token: String,
-    items: Vec<ImportInput>,
 ) -> Result<(), String> {
-    {
-        let guard = app_state
-            .inner
-            .lock()
-            .map_err(|e| format!("app state lock: {}", e))?;
-        if guard.is_some() {
-            return Err("An import batch is already in progress.".into());
-        }
-    }
-
-    let state_path = imports_state_path(&app, collection_id)?;
-    let state = ImportsState {
-        items: items
-            .into_iter()
-            .map(|i| ImportItem {
-                stem: i.stem,
-                sidecar_path: i.sidecar_path,
-                image_path: i.image_path,
-                status: ImportStatus::Pending,
-                error: None,
-                image_id: None,
-            })
-            .collect(),
-    };
-    save_imports_state(&state_path, &state)?;
-
-    let folder = PathBuf::from(folder);
     let active = Arc::new(ActiveImports {
         collection_id,
-        folder: folder.clone(),
+        folder,
         paused: AtomicBool::new(false),
     });
     {
@@ -1205,30 +902,69 @@ pub async fn start_imports(
             .map_err(|e| format!("app state lock: {}", e))?;
         *guard = Some(active.clone());
     }
-
     let tokens = Arc::new(Mutex::new(TokenState {
         access_token,
         refresh_token,
     }));
-    let app_for_task = app.clone();
     let instance_url = instance_url.trim_end_matches('/').to_string();
     tauri::async_runtime::spawn(async move {
-        let _guard = ImportsDispatcherGuard {
-            app: app_for_task.clone(),
-        };
-        run_imports_dispatcher(
-            app_for_task,
-            state_path,
-            folder,
-            active,
-            instance_url,
-            tokens,
-            collection_id,
-        )
-        .await;
+        let _guard = ImportsDispatcherGuard { app: app.clone() };
+        import_pipeline::run(app, state_path, active, instance_url, tokens, collection_id)
+            .await;
     });
-
     Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_imports(
+    app: tauri::AppHandle,
+    app_state: tauri::State<'_, ImportsAppState>,
+    collection_id: u64,
+    folder: String,
+    instance_url: String,
+    access_token: String,
+    refresh_token: String,
+    items: Vec<ImportInput>,
+    pre_collection_id: Option<u64>,
+    concurrency: Option<u32>,
+) -> Result<(), String> {
+    ensure_idle(&app_state)?;
+
+    let state_path = imports_state_path(&app, collection_id)?;
+    let mut items: Vec<ImportItem> = items
+        .into_iter()
+        .map(|i| ImportItem {
+            stem: i.stem,
+            sidecar_path: i.sidecar_path,
+            image_path: i.image_path,
+            status: ImportStatus::Pending,
+            error: None,
+            image_id: None,
+            pre_image_uuid: None,
+            uploaded: false,
+        })
+        .collect();
+    // Folder order is import order.
+    items.sort_by(|a, b| a.stem.cmp(&b.stem));
+    let state = ImportsState {
+        pre_collection_id,
+        concurrency: clamp_concurrency(concurrency.unwrap_or(DEFAULT_CONCURRENCY)),
+        items,
+        warnings: Vec::new(),
+    };
+    save_imports_state(&state_path, &state)?;
+
+    spawn_pipeline(
+        app,
+        &app_state,
+        collection_id,
+        PathBuf::from(folder),
+        state_path,
+        instance_url,
+        access_token,
+        refresh_token,
+    )
 }
 
 #[tauri::command]
@@ -1250,20 +986,12 @@ pub async fn resume_imports(
     app: tauri::AppHandle,
     app_state: tauri::State<'_, ImportsAppState>,
     collection_id: u64,
-    folder: String,
     instance_url: String,
     access_token: String,
     refresh_token: String,
+    concurrency: Option<u32>,
 ) -> Result<(), String> {
-    {
-        let guard = app_state
-            .inner
-            .lock()
-            .map_err(|e| format!("app state lock: {}", e))?;
-        if guard.is_some() {
-            return Err("An import batch is already in progress.".into());
-        }
-    }
+    ensure_idle(&app_state)?;
 
     let state_path = imports_state_path(&app, collection_id)?;
     if !state_path.exists() {
@@ -1272,51 +1000,28 @@ pub async fn resume_imports(
 
     // Failed items get another chance; pending items run for the first time.
     let mut state = load_imports_state(&state_path);
+    let folder = batch_folder(&state).ok_or("The saved import batch is empty.")?;
     for item in state.items.iter_mut() {
         if item.status == ImportStatus::Failed {
             item.status = ImportStatus::Pending;
             item.error = None;
         }
     }
+    if let Some(n) = concurrency {
+        state.concurrency = clamp_concurrency(n);
+    }
     save_imports_state(&state_path, &state)?;
 
-    let folder = PathBuf::from(folder);
-    let active = Arc::new(ActiveImports {
+    spawn_pipeline(
+        app,
+        &app_state,
         collection_id,
-        folder: folder.clone(),
-        paused: AtomicBool::new(false),
-    });
-    {
-        let mut guard = app_state
-            .inner
-            .lock()
-            .map_err(|e| format!("app state lock: {}", e))?;
-        *guard = Some(active.clone());
-    }
-
-    let tokens = Arc::new(Mutex::new(TokenState {
+        folder,
+        state_path,
+        instance_url,
         access_token,
         refresh_token,
-    }));
-    let app_for_task = app.clone();
-    let instance_url = instance_url.trim_end_matches('/').to_string();
-    tauri::async_runtime::spawn(async move {
-        let _guard = ImportsDispatcherGuard {
-            app: app_for_task.clone(),
-        };
-        run_imports_dispatcher(
-            app_for_task,
-            state_path,
-            folder,
-            active,
-            instance_url,
-            tokens,
-            collection_id,
-        )
-        .await;
-    });
-
-    Ok(())
+    )
 }
 
 #[tauri::command]
@@ -1338,7 +1043,11 @@ pub async fn get_imports_state(
                 a.paused.load(Ordering::Relaxed),
                 Some(a.folder.display().to_string()),
             ),
-            _ => (false, false, None),
+            _ => (
+                false,
+                false,
+                batch_folder(&state).map(|f| f.display().to_string()),
+            ),
         }
     };
     Ok(ImportsStateResponse {
@@ -1346,14 +1055,25 @@ pub async fn get_imports_state(
         active,
         paused,
         folder,
+        pre_collection_id: state.pre_collection_id,
+        concurrency: state.concurrency,
+        warnings: state.warnings,
     })
 }
 
+/// Forget the saved batch. A staged batch first cancels the upload slots it
+/// still holds, so they don't hold up the review queue until they expire;
+/// `force` skips that when the server can't be reached.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn clear_imports(
     app: tauri::AppHandle,
     app_state: tauri::State<'_, ImportsAppState>,
     collection_id: u64,
+    instance_url: String,
+    access_token: String,
+    refresh_token: String,
+    force: Option<bool>,
 ) -> Result<(), String> {
     {
         let guard = app_state
@@ -1367,8 +1087,142 @@ pub async fn clear_imports(
         }
     }
     let path = imports_state_path(&app, collection_id)?;
+    let state = load_imports_state(&path);
+    if let (Some(pc), false) = (state.pre_collection_id, force.unwrap_or(false)) {
+        let open: Vec<String> = state
+            .items
+            .iter()
+            .filter(|i| i.status != ImportStatus::Committed && i.status != ImportStatus::Skipped)
+            .filter_map(|i| i.pre_image_uuid.clone())
+            .collect();
+        if !open.is_empty() {
+            let tokens = Mutex::new(TokenState {
+                access_token,
+                refresh_token,
+            });
+            import_pipeline::cancel_staged_slots(
+                &app,
+                &reqwest::Client::new(),
+                instance_url.trim_end_matches('/'),
+                &tokens,
+                pc,
+                &open,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Couldn't cancel the {} upload slot(s) this batch still holds: {}",
+                    open.len(),
+                    e
+                )
+            })?;
+        }
+    }
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_saved_by_older_versions_loads_as_a_direct_batch() {
+        let raw = r#"{"items": [{"stem": "000001", "sidecar_path": "/f/000001.json",
+            "image_path": "/f/000001.jpg", "status": "committed", "image_id": 7}]}"#;
+        let state: ImportsState = serde_json::from_str(raw).unwrap();
+        assert_eq!(state.pre_collection_id, None);
+        assert_eq!(state.concurrency, DEFAULT_CONCURRENCY);
+        assert!(state.warnings.is_empty());
+        let item = &state.items[0];
+        assert_eq!(item.status, ImportStatus::Committed);
+        assert_eq!(item.image_id, Some(7));
+        assert_eq!(item.pre_image_uuid, None);
+        assert!(!item.uploaded);
+    }
+
+    #[test]
+    fn staged_item_round_trips() {
+        let state = ImportsState {
+            pre_collection_id: Some(3),
+            concurrency: 6,
+            items: vec![ImportItem {
+                stem: "000002".into(),
+                sidecar_path: "/f/000002.json".into(),
+                image_path: "/f/000002.tif".into(),
+                status: ImportStatus::Pending,
+                error: None,
+                image_id: None,
+                pre_image_uuid: Some("abc".into()),
+                uploaded: true,
+            }],
+            warnings: vec!["note".into()],
+        };
+        let back: ImportsState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back.pre_collection_id, Some(3));
+        assert_eq!(back.concurrency, 6);
+        assert_eq!(back.items[0].pre_image_uuid.as_deref(), Some("abc"));
+        assert!(back.items[0].uploaded);
+        assert_eq!(back.warnings, vec!["note".to_string()]);
+    }
+
+    #[test]
+    fn concurrency_is_clamped() {
+        assert_eq!(clamp_concurrency(0), 1);
+        assert_eq!(clamp_concurrency(5), 5);
+        assert_eq!(clamp_concurrency(99), MAX_CONCURRENCY);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yd-imports-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_sidecar(dir: &Path) -> PathBuf {
+        let path = dir.join("000001.json");
+        std::fs::write(&path, r#"{"filename": "000001.jpg", "title": "T"}"#).unwrap();
+        path
+    }
+
+    #[test]
+    fn done_markers_record_how_the_pair_was_imported() {
+        let dir = temp_dir("markers");
+        let cases = [
+            (
+                DoneMarker::Imported { image_id: 42 },
+                DoneInfo { image_id: Some(42), staged: false, skipped: false },
+            ),
+            (
+                DoneMarker::Staged {
+                    pre_collection_id: 3,
+                    pre_image_uuid: "u-1".into(),
+                },
+                DoneInfo { image_id: None, staged: true, skipped: false },
+            ),
+            (
+                DoneMarker::SkippedPreviouslyRejected,
+                DoneInfo { image_id: None, staged: false, skipped: true },
+            ),
+        ];
+        for (marker, expected) in cases {
+            let sidecar = write_sidecar(&dir);
+            let done = mark_sidecar_done(&sidecar, &marker).unwrap();
+            assert!(!sidecar.exists());
+            assert_eq!(read_done_info(&done), expected);
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&done).unwrap()).unwrap();
+            assert_eq!(v["title"], "T");
+            assert!(v["committed"]["at"].is_string());
+            std::fs::remove_file(done).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

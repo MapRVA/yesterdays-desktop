@@ -13,6 +13,19 @@
         source: { id: number; name: string };
     };
 
+    type PreCollection = {
+        id: number;
+        name: string;
+        review_url: string;
+        counts: {
+            uploading: number;
+            awaiting_review: number;
+            reserved: number;
+            queued_for_import: number;
+            errors: number;
+        };
+    };
+
     type Sidecar = {
         filename: string;
         title: string;
@@ -39,6 +52,8 @@
         stem: string;
         done_path: string;
         image_id: number | null;
+        staged: boolean;
+        skipped: boolean;
     };
 
     type PreflightError = { source: string; message: string };
@@ -51,7 +66,7 @@
         license_names: string[];
     };
 
-    type ImportStatus = "pending" | "committed" | "failed";
+    type ImportStatus = "pending" | "committed" | "skipped" | "failed";
 
     type ImportItem = {
         stem: string;
@@ -60,6 +75,8 @@
         status: ImportStatus;
         error?: string;
         image_id?: number;
+        pre_image_uuid?: string;
+        uploaded?: boolean;
     };
 
     type ImportsStateResponse = {
@@ -67,6 +84,9 @@
         active: boolean;
         paused: boolean;
         folder: string | null;
+        pre_collection_id: number | null;
+        concurrency: number;
+        warnings: string[];
     };
 
     type ImportProgress = {
@@ -74,17 +94,31 @@
         status: ImportStatus;
         error?: string;
         image_id?: number;
+        pre_image_uuid?: string;
         done: number;
         total: number;
     };
 
-    type ImportActivity = { stem: string; phase: string };
+    type ImportActivity = {
+        stem: string;
+        phase: "uploading" | "committing" | "retrying";
+        error?: string;
+        retry?: number;
+        max_retries?: number;
+        retry_in_secs?: number;
+    };
 
     type ImportComplete = { paused: boolean; stopped_on_error: boolean };
     type ImportErrorEvent = { message: string };
 
+    const CONCURRENCY_KEY = "importConcurrency";
+    const CONCURRENCY_CHOICES = [1, 2, 3, 4, 5, 6, 7, 8];
+
     let collectionId = $derived(page.params.id!);
     let collection: Collection | null = $state(null);
+    // The collection's review queue, if it has one: new images are staged
+    // there instead of being imported directly.
+    let preCollection = $state<PreCollection | null>(null);
     let loading = $state(true);
     let loadError = $state("");
 
@@ -93,17 +127,45 @@
     let preflightRunning = $state(false);
     let preflightError = $state("");
 
+    let concurrency = $state(
+        Number(localStorage.getItem(CONCURRENCY_KEY)) || 4,
+    );
+    $effect(() => {
+        localStorage.setItem(CONCURRENCY_KEY, String(concurrency));
+    });
+
     let batchItems: ImportItem[] = $state([]);
     let batchActive = $state(false);
     let batchPaused = $state(false);
-    let activeStem = $state<string | null>(null);
+    let batchPreCollectionId = $state<number | null>(null);
+    let batchWarnings: string[] = $state([]);
+    // What each running image is doing right now, by stem.
+    let activities: Record<string, ImportActivity> = $state({});
     let batchError = $state("");
     let starting = $state(false);
     let pausing = $state(false);
     let clearing = $state(false);
+    // Clearing a staged batch cancels its open slots on the server; if that
+    // fails, offer to clear locally anyway.
+    let clearFailed = $state(false);
 
+    let batchStaged = $derived(
+        batchItems.length > 0
+            ? batchPreCollectionId !== null
+            : preCollection !== null,
+    );
+    // A direct batch saved before the collection started requiring review
+    // can't finish: its commits will be refused.
+    let batchNeedsRestaging = $derived(
+        batchItems.length > 0 &&
+            batchPreCollectionId === null &&
+            preCollection !== null,
+    );
     let committedCount = $derived(
         batchItems.filter((i) => i.status === "committed").length,
+    );
+    let skippedCount = $derived(
+        batchItems.filter((i) => i.status === "skipped").length,
     );
     let failedCount = $derived(
         batchItems.filter((i) => i.status === "failed").length,
@@ -115,19 +177,30 @@
     let pct = $derived(
         totalCount > 0
             ? Math.round(
-                  ((committedCount + failedCount) / totalCount) * 100,
+                  ((committedCount + skippedCount + failedCount) /
+                      totalCount) *
+                      100,
               )
             : 0,
     );
     let canResume = $derived(
         !batchActive && (pendingCount > 0 || failedCount > 0),
     );
-    let sortedBatchItems = $derived(
-        [...batchItems].sort((a, b) => a.stem.localeCompare(b.stem)),
+    let failures = $derived(batchItems.filter((i) => i.status === "failed"));
+    let activityList = $derived(
+        Object.values(activities).sort((a, b) => a.stem.localeCompare(b.stem)),
     );
-    let firstFailure = $derived(
-        sortedBatchItems.find((i) => i.status === "failed") ?? null,
+    // Last finished item in stem order: where a stopped batch left off.
+    let lastDone = $derived(
+        batchItems.reduce<ImportItem | null>(
+            (last, i) =>
+                i.status === "committed" && (!last || i.stem > last.stem)
+                    ? i
+                    : last,
+            null,
+        ),
     );
+    let reviewUrl = $derived(preCollection?.review_url ?? null);
 
     function authHeaders(): HeadersInit {
         return auth.accessToken
@@ -149,6 +222,7 @@
         loading = true;
         loadError = "";
         collection = null;
+        preCollection = null;
         try {
             const resp = await fetch(
                 `${auth.instanceUrl}/api/v2/collections/${id}/`,
@@ -157,12 +231,25 @@
             if (!resp.ok)
                 throw new Error(`Collection: server returned ${resp.status}`);
             collection = await resp.json();
-            await refreshBatchState();
+            await Promise.all([loadPreCollection(id), refreshBatchState()]);
         } catch (e) {
             loadError = String(e);
         } finally {
             loading = false;
         }
+    }
+
+    async function loadPreCollection(id: string) {
+        const resp = await fetch(
+            `${auth.instanceUrl}/api/v2/pre-collections/?target_collection=${id}`,
+            { headers: authHeaders() },
+        );
+        // Only importers can see review queues; anyone else can't import here.
+        if (resp.status === 403) return;
+        if (!resp.ok)
+            throw new Error(`Review queue: server returned ${resp.status}`);
+        const data: { results: PreCollection[] } = await resp.json();
+        preCollection = data.results[0] ?? null;
     }
 
     async function refreshBatchState() {
@@ -175,6 +262,9 @@
             batchItems = resp.items;
             batchActive = resp.active;
             batchPaused = resp.paused;
+            batchPreCollectionId = resp.pre_collection_id;
+            batchWarnings = resp.warnings;
+            if (resp.items.length > 0) concurrency = resp.concurrency;
             if (!folder && resp.folder) {
                 folder = resp.folder;
             }
@@ -197,26 +287,33 @@
             };
             await register(
                 listen<ImportProgress>("import-progress", (ev) => {
-                    const { stem, status, error, image_id } = ev.payload;
+                    const { stem, status, error, image_id, pre_image_uuid } =
+                        ev.payload;
                     batchItems = batchItems.map((i) =>
                         i.stem === stem
-                            ? { ...i, status, error, image_id }
+                            ? { ...i, status, error, image_id, pre_image_uuid }
                             : i,
                     );
-                    if (activeStem === stem) activeStem = null;
+                    const { [stem]: _, ...rest } = activities;
+                    activities = rest;
                 }),
             );
             await register(
                 listen<ImportActivity>("import-activity", (ev) => {
-                    if (ev.payload.phase === "uploading") {
-                        activeStem = ev.payload.stem;
-                    }
+                    activities = {
+                        ...activities,
+                        [ev.payload.stem]: ev.payload,
+                    };
                 }),
             );
             await register(
                 listen<ImportComplete>("import-complete", () => {
-                    activeStem = null;
+                    activities = {};
                     void refreshBatchState();
+                    if (collection)
+                        void loadPreCollection(String(collection.id)).catch(
+                            () => {},
+                        );
                 }),
             );
             await register(
@@ -232,7 +329,7 @@
             listeners.forEach((un) => un());
             if (collection?.id !== cid) {
                 batchItems = [];
-                activeStem = null;
+                activities = {};
             }
         };
     });
@@ -269,22 +366,26 @@
         }
     }
 
+    function signedIn(): boolean {
+        if (!auth.accessToken || !auth.refreshToken || !auth.instanceUrl) {
+            batchError = "Not signed in.";
+            return false;
+        }
+        return true;
+    }
+
     async function startBatch() {
         if (!collection || !preflight || !folder) return;
         if (preflight.errors.length > 0) return;
         if (preflight.pending.length === 0) return;
-        if (
-            !auth.accessToken ||
-            !auth.refreshToken ||
-            !auth.instanceUrl
-        ) {
-            batchError = "Not signed in.";
-            return;
-        }
+        if (!signedIn()) return;
 
         starting = true;
         batchError = "";
         try {
+            // Check again right before starting: whether the collection
+            // requires review decides how the batch runs.
+            await loadPreCollection(String(collection.id));
             await invoke("start_imports", {
                 collectionId: collection.id,
                 folder,
@@ -296,6 +397,8 @@
                     sidecar_path: p.sidecar_path,
                     image_path: p.image_path,
                 })),
+                preCollectionId: preCollection?.id ?? null,
+                concurrency,
             });
             await refreshBatchState();
         } catch (e) {
@@ -318,23 +421,16 @@
     }
 
     async function resumeBatch() {
-        if (!collection || !folder) return;
-        if (
-            !auth.accessToken ||
-            !auth.refreshToken ||
-            !auth.instanceUrl
-        ) {
-            batchError = "Not signed in.";
-            return;
-        }
+        if (!collection) return;
+        if (!signedIn()) return;
         batchError = "";
         try {
             await invoke("resume_imports", {
                 collectionId: collection.id,
-                folder,
                 instanceUrl: auth.instanceUrl,
                 accessToken: auth.accessToken,
                 refreshToken: auth.refreshToken,
+                concurrency,
             });
             await refreshBatchState();
         } catch (e) {
@@ -342,11 +438,19 @@
         }
     }
 
-    async function clearBatch() {
+    async function clearBatch(force = false) {
         if (!collection) return;
         clearing = true;
+        batchError = "";
         try {
-            await invoke("clear_imports", { collectionId: collection.id });
+            await invoke("clear_imports", {
+                collectionId: collection.id,
+                instanceUrl: auth.instanceUrl ?? "",
+                accessToken: auth.accessToken ?? "",
+                refreshToken: auth.refreshToken ?? "",
+                force,
+            });
+            clearFailed = false;
             await refreshBatchState();
             // Re-running preflight gives us a fresh view of the folder
             // (e.g. after a successful batch finished, any .done files
@@ -354,14 +458,10 @@
             if (folder) await runPreflight();
         } catch (e) {
             batchError = String(e);
+            clearFailed = !force && batchStaged;
         } finally {
             clearing = false;
         }
-    }
-
-    function fileName(path: string): string {
-        const parts = path.split(/[\\/]/);
-        return parts[parts.length - 1] || path;
     }
 </script>
 
@@ -397,11 +497,30 @@
     <div class="alert alert-danger" role="alert">{loadError}</div>
 {:else if collection}
     <h1 class="mb-3">Import images</h1>
-    <p class="text-body-secondary mb-4">
+    <p class="text-body-secondary mb-3">
         Import a folder of new images into <strong>{collection.name}</strong>.
         Each image must be paired with a JSON sidecar (e.g.
         <code>000001.json</code> + <code>000001.tif</code>) and the numbering must be contiguous.
     </p>
+
+    {#if batchStaged}
+        <div class="alert alert-info small mb-4" role="note">
+            <strong>New images are reviewed first.</strong>
+            They're staged in the review queue
+            {#if preCollection}<strong>{preCollection.name}</strong>{/if}, and
+            appear in the collection, in folder order, once staff keep them on
+            the website.
+            {#if reviewUrl}
+                <a href={reviewUrl} target="_blank" rel="noopener noreferrer"
+                    >Open the review page</a
+                >.
+            {/if}
+        </div>
+    {:else}
+        <div class="alert alert-secondary small mb-4" role="note">
+            Images are added to the collection directly, in folder order.
+        </div>
+    {/if}
 
     <!-- Step 1: pick folder + run preflight -->
     <div class="card mb-4">
@@ -485,38 +604,33 @@
                     <strong
                         >{preflight.completed.length.toLocaleString()}</strong
                     >
-                    already imported (<code>.json.done</code>)
+                    already done (<code>.json.done</code>)
                 </div>
 
-                {#if preflight.completed.length > 0}
-                    <details class="mb-3">
-                        <summary class="small">
-                            Already-imported pairs ({preflight.completed.length})
-                        </summary>
-                        <ul class="small mt-2 mb-0">
-                            {#each preflight.completed as c (c.stem)}
-                                <li>
-                                    <code>{c.stem}</code>
-                                    {#if c.image_id != null}
-                                        → image #{c.image_id}
-                                    {/if}
-                                </li>
-                            {/each}
-                        </ul>
-                    </details>
-                {/if}
-
                 {#if preflight.pending.length > 0 && preflight.errors.length === 0 && batchItems.length === 0}
-                    <button
-                        type="button"
-                        class="btn btn-primary"
-                        disabled={starting}
-                        onclick={startBatch}
-                    >
-                        {starting
-                            ? "Starting…"
-                            : `Import ${preflight.pending.length.toLocaleString()} image${preflight.pending.length === 1 ? "" : "s"}`}
-                    </button>
+                    <div class="d-flex align-items-center gap-3 flex-wrap">
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            disabled={starting}
+                            onclick={startBatch}
+                        >
+                            {starting
+                                ? "Starting…"
+                                : `${batchStaged ? "Stage" : "Import"} ${preflight.pending.length.toLocaleString()} image${preflight.pending.length === 1 ? "" : "s"}`}
+                        </button>
+                        <label class="small text-body-secondary d-flex align-items-center gap-2 mb-0">
+                            Parallel uploads
+                            <select
+                                class="form-select form-select-sm w-auto"
+                                bind:value={concurrency}
+                            >
+                                {#each CONCURRENCY_CHOICES as n (n)}
+                                    <option value={n}>{n}</option>
+                                {/each}
+                            </select>
+                        </label>
+                    </div>
                 {/if}
             </div>
         </div>
@@ -529,9 +643,10 @@
                 <h2 class="h5 card-title">3. Upload</h2>
                 <div class="small text-body-secondary mb-1">
                     {#if batchActive && batchPaused}
-                        Pausing (letting the current upload finish)…
+                        Pausing (letting running uploads finish)…
                     {:else if batchActive}
-                        Importing…
+                        {batchStaged ? "Staging" : "Importing"} ({concurrency} at
+                        a time)…
                     {:else if pendingCount > 0 || failedCount > 0}
                         Stopped
                     {:else}
@@ -549,25 +664,85 @@
                         {pct}%
                     </div>
                 </div>
-                <div class="small text-body-secondary mb-3">
-                    <strong>{committedCount.toLocaleString()}</strong> imported
+                <div class="small text-body-secondary mb-1">
+                    <strong>{committedCount.toLocaleString()}</strong>
+                    {batchStaged ? "staged for review" : "imported"}
+                    {#if skippedCount > 0}
+                        · <strong>{skippedCount.toLocaleString()}</strong> skipped
+                        (discarded before)
+                    {/if}
                     · <strong>{failedCount.toLocaleString()}</strong> failed ·
                     <strong>{pendingCount.toLocaleString()}</strong> pending ·
                     {totalCount.toLocaleString()} total
                 </div>
+                {#if lastDone && !batchStaged}
+                    <div class="small text-body-secondary mb-3">
+                        Last imported: <code>{lastDone.stem}</code>{#if lastDone.image_id != null}
+                            {" "}as image #{lastDone.image_id}{/if}.
+                    </div>
+                {/if}
 
-                {#if firstFailure}
+                {#if activityList.length > 0}
+                    <ul class="list-unstyled small mb-3">
+                        {#each activityList as a (a.stem)}
+                            <li>
+                                {#if a.phase === "retrying"}
+                                    <span class="text-warning-emphasis">
+                                        <strong>Retrying <code>{a.stem}</code></strong>
+                                        in {a.retry_in_secs}s (retry {a.retry} of
+                                        {a.max_retries})</span
+                                    >
+                                    {#if a.error}
+                                        <div class="text-break text-body-secondary ms-3">
+                                            {a.error}
+                                        </div>
+                                    {/if}
+                                {:else}
+                                    <span class="text-body-secondary"
+                                        >{a.phase === "committing"
+                                            ? "Committing"
+                                            : "Uploading"}
+                                        <code>{a.stem}</code></span
+                                    >
+                                {/if}
+                            </li>
+                        {/each}
+                    </ul>
+                {/if}
+
+                {#if batchNeedsRestaging && !batchActive}
+                    <div class="alert alert-warning small" role="alert">
+                        This collection now requires review, so the rest of
+                        this batch can't be imported directly.
+                        <strong>Clear batch</strong>, then import the folder
+                        again to stage the remaining images. Images already
+                        imported keep their <code>.json.done</code> markers.
+                    </div>
+                {/if}
+
+                {#each failures as failure (failure.stem)}
                     <div class="alert alert-danger small" role="alert">
-                        <strong>Import stopped on
-                            <code>{firstFailure.stem}</code>.</strong>
-                        {firstFailure.error ?? "(no error message)"}
+                        <strong>{batchStaged ? "Staging" : "Import"} stopped on
+                            <code>{failure.stem}</code>.</strong>
+                        {failure.error ?? "(no error message)"}
                         <div class="mt-2">
                             Fix the issue (edit the JSON, replace the image,
                             etc.) and click <strong>Resume</strong> to pick up
                             where it left off.
+                            {#if batchStaged}
+                                Images after it keep their places in the review
+                                queue, but staff can't import them until this
+                                one is fixed or the batch is cleared.
+                            {/if}
                         </div>
                     </div>
-                {/if}
+                {/each}
+
+                {#each batchWarnings as warning (warning)}
+                    <div class="alert alert-warning small" role="status">
+                        {warning}
+                    </div>
+                {/each}
 
                 {#if batchError}
                     <div class="alert alert-danger small" role="alert">
@@ -575,7 +750,22 @@
                     </div>
                 {/if}
 
-                <div class="d-flex gap-2 mb-3 flex-wrap">
+                {#if batchStaged && !batchActive && pendingCount === 0 && failedCount === 0 && committedCount > 0}
+                    <div class="alert alert-success small" role="status">
+                        <strong>{committedCount.toLocaleString()}</strong>
+                        image{committedCount === 1 ? " is" : "s are"} waiting
+                        for review.
+                        {#if reviewUrl}
+                            <a
+                                href={reviewUrl}
+                                target="_blank"
+                                rel="noopener noreferrer">Open the review page</a
+                            >.
+                        {/if}
+                    </div>
+                {/if}
+
+                <div class="d-flex gap-2 mb-3 flex-wrap align-items-center">
                     {#if batchActive && !batchPaused}
                         <button
                             type="button"
@@ -586,7 +776,7 @@
                             {pausing ? "Pausing…" : "Pause"}
                         </button>
                     {/if}
-                    {#if canResume}
+                    {#if canResume && !batchNeedsRestaging}
                         <button
                             type="button"
                             class="btn btn-primary btn-sm"
@@ -594,76 +784,38 @@
                         >
                             Resume
                         </button>
+                        <label class="small text-body-secondary d-flex align-items-center gap-2 mb-0">
+                            Parallel uploads
+                            <select
+                                class="form-select form-select-sm w-auto"
+                                bind:value={concurrency}
+                            >
+                                {#each CONCURRENCY_CHOICES as n (n)}
+                                    <option value={n}>{n}</option>
+                                {/each}
+                            </select>
+                        </label>
                     {/if}
                     {#if !batchActive}
                         <button
                             type="button"
                             class="btn btn-outline-danger btn-sm"
                             disabled={clearing}
-                            onclick={clearBatch}
+                            onclick={() => clearBatch(false)}
                         >
                             {clearing ? "Clearing…" : "Clear batch"}
                         </button>
+                        {#if clearFailed}
+                            <button
+                                type="button"
+                                class="btn btn-link btn-sm text-danger"
+                                disabled={clearing}
+                                onclick={() => clearBatch(true)}
+                            >
+                                Clear anyway (open slots expire within 24 hours)
+                            </button>
+                        {/if}
                     {/if}
-                </div>
-
-                <div class="table-responsive">
-                    <table class="table table-sm align-middle">
-                        <thead>
-                            <tr>
-                                <th style="width: 90px;">Stem</th>
-                                <th>Image file</th>
-                                <th style="width: 220px;">Status</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {#each sortedBatchItems as item (item.stem)}
-                                <tr>
-                                    <td><code>{item.stem}</code></td>
-                                    <td class="small text-break">
-                                        {fileName(item.image_path)}
-                                    </td>
-                                    <td>
-                                        {#if activeStem === item.stem}
-                                            <span class="badge text-bg-primary">
-                                                <span
-                                                    class="spinner-border spinner-border-sm me-1"
-                                                    style="width: 0.7em; height: 0.7em;"
-                                                    role="status"
-                                                    aria-hidden="true"
-                                                ></span>
-                                                Uploading
-                                            </span>
-                                        {:else if item.status === "committed"}
-                                            <span
-                                                class="badge text-bg-success"
-                                            >
-                                                Imported{#if item.image_id != null}
-                                                    {" "}#{item.image_id}
-                                                {/if}
-                                            </span>
-                                        {:else if item.status === "failed"}
-                                            <span class="badge text-bg-danger"
-                                                >Failed</span
-                                            >
-                                            {#if item.error}
-                                                <div
-                                                    class="small text-danger text-break mt-1"
-                                                >
-                                                    {item.error}
-                                                </div>
-                                            {/if}
-                                        {:else}
-                                            <span
-                                                class="badge text-bg-secondary"
-                                                >Pending</span
-                                            >
-                                        {/if}
-                                    </td>
-                                </tr>
-                            {/each}
-                        </tbody>
-                    </table>
                 </div>
             </div>
         </div>

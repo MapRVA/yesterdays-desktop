@@ -1,3 +1,4 @@
+mod import_pipeline;
 mod imports;
 mod prepare;
 
