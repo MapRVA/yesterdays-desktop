@@ -3,7 +3,7 @@
 > [!WARNING]  
 > Early-stage, pre-release software. You have been warned.
 
-This is a [Tauri](https://tauri.app/) + [Svelte](https://svelte.dev/) + [Bootstrap](https://getbootstrap.com/) app for interfacing with the [Yesterdays](https://docs.yesterdays.maprva.org/) API v2.
+This is a [Tauri](https://tauri.app/) + [Svelte](https://svelte.dev/) + [Bootstrap](https://getbootstrap.com/) app for interfacing with the [Yesterdays](http://docs.yesterdays.today/dev/api/) API v2.
 
 ## Installation
 
